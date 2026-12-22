@@ -1,70 +1,34 @@
-"""
-claims-pdf-to-exhibit / src/pipeline.py
-========================================
-Document AI pipeline that reads PDF claims / EOB reports and outputs:
-  - Structured pandas DataFrames
-  - Excel exhibit workbooks (Exhibit 1 + Exhibit 2)
-  - JSON structured data (for downstream systems)
-  - Narrative summary
-
-Architecture (mirrors LedgrAI's lease PDF → amortization schedule):
-
-  PDF Input
-      │
-      ▼
-  [Extractor]  ←── pdfplumber (layout-aware text extraction)
-      │
-      ▼
-  [Classifier] ←── LLM (identify table type: PMPM, membership, EOB, etc.)
-      │
-      ▼
-  [Parser]     ←── LLM structured extraction → JSON schema
-      │
-      ▼
-  [Validator]  ←── Data quality checks, cross-footing, completeness
-      │
-      ▼
-  [Normaliser] ←── Convert to long-format DataFrame
-      │
-      ├──► Excel Exhibit (openpyxl)
-      ├──► JSON output
-      └──► Narrative report
-
-Usage:
-    python src/pipeline.py --input data/claims_report.pdf
-    python src/pipeline.py --input data/ --batch          # batch all PDFs in folder
-"""
+"""Convert claims PDFs to validated JSON, Excel and Markdown with python -m src.pipeline."""
 
 import argparse
 import json
 import os
-import re
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import pdfplumber
-from anthropic import Anthropic
 
-from .pdf_extractor import extract_pdf_content, classify_pages
-from .llm_parser import parse_tables_with_llm, validate_extracted_data
 from .exhibit_builder import build_exhibit_from_df
-from .normalizer import normalize_to_long_format
+from .llm_parser import (
+    DEFAULT_MODEL,
+    parse_tables_with_llm,
+    response_text,
+    validate_extracted_data,
+)
+from .normalizer import enrollment_by_lob, normalize_to_long_format
+from .pdf_extractor import classify_pages, extract_pdf_content
 
-# ── Anthropic client ──────────────────────────────────────────────────────────
-client = Anthropic()
 
-OUTPUT_DIR = Path("output")
-
-
-def run_pipeline(pdf_path: str, output_dir: str = "output") -> dict[str, Any]:
+def run_pipeline(
+    pdf_path: str, output_dir: str = "output", *, client=None, model: str | None = None
+) -> dict[str, Any]:
     """
     Full PDF → Exhibit pipeline.
     Returns a dict with keys: df, excel_path, json_path, narrative
     """
     pdf_path = Path(pdf_path)
-    out_dir  = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(output_dir)
+    model = model or os.getenv("ANTHROPIC_MODEL") or DEFAULT_MODEL
     stem = pdf_path.stem
 
     print(f"\n📄 Processing: {pdf_path.name}")
@@ -72,14 +36,20 @@ def run_pipeline(pdf_path: str, output_dir: str = "output") -> dict[str, Any]:
     # ── Step 1: Extract text + tables from PDF ─────────────────────────────
     print("  [1/5] Extracting PDF content...")
     raw_content = extract_pdf_content(str(pdf_path))
-    page_types  = classify_pages(raw_content)
-    print(f"        {len(raw_content['pages'])} pages | "
-          f"types: {', '.join(set(page_types.values()))}")
+    page_types = classify_pages(raw_content)
+    print(f"        {len(raw_content['pages'])} pages | types: {', '.join(set(page_types.values()))}")
 
     # ── Step 2: LLM structured extraction ─────────────────────────────────
     print("  [2/5] Parsing tables with LLM...")
-    extracted = parse_tables_with_llm(raw_content, client)
-    print(f"        Extracted {len(extracted.get('records', []))} records")
+    if not raw_content["full_text"].strip():
+        raise ValueError("No readable text in PDF. Apply OCR before running the pipeline.")
+    if client is None:
+        if not os.getenv("ANTHROPIC_API_KEY"):
+            raise ValueError("Set ANTHROPIC_API_KEY or use demo_from_excel.py for the offline demo")
+        from anthropic import Anthropic
+
+        client = Anthropic()
+    extracted = parse_tables_with_llm(raw_content, client, model=model)
 
     # ── Step 3: Validate ───────────────────────────────────────────────────
     print("  [3/5] Validating extracted data...")
@@ -88,8 +58,7 @@ def run_pipeline(pdf_path: str, output_dir: str = "output") -> dict[str, Any]:
         for w in validation["warnings"]:
             print(f"        ⚠️  {w}")
     if validation["errors"]:
-        for e in validation["errors"]:
-            print(f"        ❌  {e}")
+        raise ValueError(" | ".join(validation["errors"]))
 
     # ── Step 4: Normalise → DataFrame ──────────────────────────────────────
     print("  [4/5] Normalising to long format...")
@@ -99,12 +68,13 @@ def run_pipeline(pdf_path: str, output_dir: str = "output") -> dict[str, Any]:
     # ── Step 5: Export ─────────────────────────────────────────────────────
     print("  [5/5] Exporting exhibits...")
     excel_path = out_dir / f"{stem}_exhibit.xlsx"
-    json_path  = out_dir / f"{stem}_data.json"
+    json_path = out_dir / f"{stem}_data.json"
 
+    narrative = _generate_narrative(df, extracted, client, model)
+    out_dir.mkdir(parents=True, exist_ok=True)
     build_exhibit_from_df(df, str(excel_path), source_pdf=pdf_path.name)
     json_path.write_text(json.dumps(extracted, indent=2, default=str), encoding="utf-8")
 
-    narrative = _generate_narrative(df, extracted, client)
     narrative_path = out_dir / f"{stem}_report.md"
     narrative_path.write_text(narrative, encoding="utf-8")
 
@@ -113,10 +83,10 @@ def run_pipeline(pdf_path: str, output_dir: str = "output") -> dict[str, Any]:
     print(f"  ✅ Report        → {narrative_path}\n")
 
     return {
-        "df":         df,
+        "df": df,
         "excel_path": str(excel_path),
-        "json_path":  str(json_path),
-        "narrative":  narrative,
+        "json_path": str(json_path),
+        "narrative": narrative,
         "validation": validation,
     }
 
@@ -143,49 +113,60 @@ def run_batch(folder: str, output_dir: str = "output") -> list[dict]:
     return results
 
 
-def _generate_narrative(df: pd.DataFrame, extracted: dict, client: Anthropic) -> str:
+def _generate_narrative(df: pd.DataFrame, extracted: dict, client, model: str) -> str:
     """Use Claude to write a narrative summary of the extracted claims data."""
     if df.empty:
         return "No data extracted from the PDF."
 
-    data_summary = df.describe().to_string() if not df.empty else "No data"
+    counts = enrollment_by_lob(df)
+    monthly = counts.groupby(level="month").sum(min_count=1)
+    enrollment = monthly.to_string() if counts.notna().all() else "Incomplete enrollment"
+    data_summary = df[["pmpm", "paid_claims"]].describe().to_string()
     records_preview = df.head(6).to_json(orient="records", date_format="iso")
 
     prompt = f"""You are an actuarial analyst. Based on the following extracted claims data,
 write a concise professional narrative (3-5 paragraphs) suitable for a client report.
 
-Data summary:
+Monthly enrollment (already counted once per line of business):
+{enrollment}
+
+Record-level statistics (unweighted, do not treat as portfolio averages):
 {data_summary}
 
 Sample records (first 6):
 {records_preview}
 
 Extraction metadata:
-- Source type: {extracted.get('document_type', 'unknown')}
-- Periods detected: {extracted.get('periods', 'unknown')}
-- LOBs detected: {extracted.get('lines_of_business', 'unknown')}
-- Providers detected: {extracted.get('providers', 'unknown')}
+- Source type: {extracted.get("document_type", "unknown")}
+- Periods detected: {extracted.get("periods", "unknown")}
+- LOBs detected: {extracted.get("lines_of_business", "unknown")}
+- Providers detected: {extracted.get("providers", "unknown")}
 
 Write a professional narrative with sections: Executive Summary, Key Findings, Notable Observations.
 Use specific numbers where available. Be concise and client-ready."""
 
     response = client.messages.create(
-        model="claude-3-5-sonnet-20241022",
+        model=model,
         max_tokens=1000,
         messages=[{"role": "user", "content": prompt}],
     )
-    return response.content[0].text
+    return response_text(response)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="PDF Claims Report → Excel Exhibit")
-    parser.add_argument("--input",   required=True, help="PDF file or folder (with --batch)")
-    parser.add_argument("--output",  default="output", help="Output directory")
-    parser.add_argument("--batch",   action="store_true", help="Process all PDFs in folder")
+    parser.add_argument("--input", required=True, help="PDF file or folder (with --batch)")
+    parser.add_argument("--output", default="output", help="Output directory")
+    parser.add_argument("--batch", action="store_true", help="Process all PDFs in folder")
     args = parser.parse_args()
 
     if args.batch:
-        run_batch(args.input, args.output)
+        results = run_batch(args.input, args.output)
+        if not results or any(item["status"] == "error" for item in results):
+            raise SystemExit(1)
     else:
-        run_pipeline(args.input, args.output)
+        try:
+            run_pipeline(args.input, args.output)
+        except (ValueError, FileNotFoundError) as exc:
+            parser.error(str(exc))
