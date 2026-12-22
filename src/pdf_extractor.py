@@ -29,7 +29,7 @@ def extract_pdf_content(pdf_path: str) -> dict[str, Any]:
                 "page_number": 1,
                 "text": "...",
                 "tables": [[row, row, ...], ...],
-                "words": [...],
+                "char_count": 123,
                 "width": 612,
                 "height": 792,
             },
@@ -56,31 +56,25 @@ def extract_pdf_content(pdf_path: str) -> dict[str, Any]:
                 x_tolerance=3, y_tolerance=3, layout=True
             ) or ""
 
-            # Extract tables (pdfplumber's layout-aware table detection)
+            # A ruled table has physical cell boundaries. Text alignment alone
+            # can split currency values or turn running prose into extra columns.
             tables = []
-            raw_tables = page.extract_tables({
-                "vertical_strategy": "text",
-                "horizontal_strategy": "text",
-                "min_words_vertical": 2,
-                "min_words_horizontal": 1,
-            })
-            if raw_tables:
-                for tbl in raw_tables:
-                    cleaned = _clean_table(tbl)
-                    if cleaned:
+            strategies = [
+                {"vertical_strategy": "lines", "horizontal_strategy": "lines"},
+                {
+                    "vertical_strategy": "text",
+                    "horizontal_strategy": "text",
+                    "min_words_vertical": 2,
+                    "min_words_horizontal": 1,
+                },
+            ]
+            for strategy in strategies:
+                for raw in page.extract_tables(strategy):
+                    cleaned = _clean_table(raw)
+                    if len(cleaned) >= 2 and max(map(len, cleaned)) >= 2:
                         tables.append(cleaned)
-
-            # If no tables found via layout, try lines-based
-            if not tables:
-                lines_tables = page.extract_tables({
-                    "vertical_strategy": "lines",
-                    "horizontal_strategy": "lines",
-                })
-                if lines_tables:
-                    for tbl in lines_tables:
-                        cleaned = _clean_table(tbl)
-                        if cleaned:
-                            tables.append(cleaned)
+                if tables:
+                    break
 
             pages_data.append({
                 "page_number": i,
