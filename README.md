@@ -1,10 +1,10 @@
 # Claims Document AI
 
-**[Open Healthcare Claims Intelligence at Document Processing](https://elenamoseyko.github.io/claims-document-ai-pdf-extract/)** · [Review three exceptions](https://elenamoseyko.github.io/claims-ai-agent/#validation) · [View the synthetic PDF](docs/company-abc.pdf)
+**[Open Healthcare Claims Intelligence at Document Processing](https://elenamoseyko.github.io/claims-document-ai-pdf-extract/)** · [Compare PDF layouts and OCR](https://elenamoseyko.github.io/claims-ai-agent/#quality) · [Review three exceptions](https://elenamoseyko.github.io/claims-ai-agent/#validation) · [View the synthetic PDF](docs/company-abc.pdf)
 
 The source document is the starting point. Inspect a monthly claims table, trace its fields to structured records, correct a review draft and investigate a December decline. No Python installation or API key is required to use the public demo.
 
-This repository owns the **document and extraction** portion of a shared application. [Claims AI Agent](https://github.com/elenamoseyko/claims-ai-agent) hosts the six-section interface, PMPM analysis, review rules, analyst brief and Excel and JSON exports. Both GitHub Pages links open the same application at different stages.
+This repository owns the **document and extraction** portion of a shared application. [Claims AI Agent](https://github.com/elenamoseyko/claims-ai-agent) hosts the shared interface, PMPM analysis, review rules, analyst brief and Excel and JSON exports. Both GitHub Pages links open the same application at different stages.
 
 ## What the visitor can verify
 
@@ -21,6 +21,37 @@ The four-page synthetic report was constructed from public Company ABC sample ag
 The [validation exercise](https://elenamoseyko.github.io/claims-ai-agent/#validation) deliberately introduces three errors into a working copy. The visitor corrects a shifted decimal on page 2, missing enrollment on page 3 and transposed digits on page 4. The transposition falls below the usual 5% discrepancy threshold, which illustrates the value of checking printed cells. Export resumes only after the draft reconciles. These examples do not estimate extraction accuracy.
 
 The [browser reader](docs/reader.mjs) supports the bundled uncompressed template only. It is not a general PDF parser. The optional model workflow below handles other text-based layouts and requires separate evaluation. Neither the source report nor the demo contains individual claim or patient details.
+
+## What changes when the source is a scan?
+
+[Open Extraction Quality](https://elenamoseyko.github.io/claims-ai-agent/#quality). Compare three digital layouts and two image-only versions of the same PPO slice. Each normalizes to 12 monthly rows with eight cells each. The 96-cell denominator covers the month, enrollment and three pairs of payments and printed rates. It is distinct from the full four-page investigation.
+
+| Input | Method | Exact printed cells |
+| --- | --- | ---: |
+| [Monthly grid, page 2](docs/company-abc.pdf#page=2) | Ruled rows | 96 / 96 |
+| [Provider ledger](docs/ledger.pdf) | Group by month and provider, verify shared enrollment | 96 / 96 |
+| [Half-year matrix](docs/matrix.pdf) | Transpose two panels | 96 / 96 |
+| [Simulated scan, 125 dpi](docs/scan.pdf) | Tesseract OCR | 96 / 96 |
+| [Simulated scan, 90 dpi](docs/fax.pdf) | Tesseract OCR | 71 / 96 |
+
+These are fixed, synthetic reports created from the same workbook. A mismatch includes punctuation or whitespace. The [extractor](tools/check_formats.py) reads printed values before consulting the workbook reference. For scans it uses known cell positions to isolate the recognition problem. It cannot locate tables in arbitrary documents. The browser replays the [recorded strings and scores](docs/quality.json) and recomputes metrics locally. OCR is offline.
+
+At an OCR confidence threshold of 85, 41 cells on the lower-resolution scan enter review, including 21 of 25 errors. Adding format, month-order and PMPM consistency checks sends 65 cells to review and catches all 25 errors in this example. The extra workload includes correct fields. A failed rate check flags all three inputs because the arithmetic alone cannot identify the culprit. Confidence is the lowest Tesseract word score in the cell. It is not a calibrated probability. The reference only scores the result and verifies corrections. It never drives routing.
+
+Select a field, compare the PDF and confirm a correction. The CSV preserves raw text, confidence, routing reasons and reviewed values. Corrections are session-only and stay separate from the verified claims dashboard. Neither a high score nor a clean arithmetic check proves a document is correct.
+
+### Rebuild the benchmark
+
+Install Tesseract with its English language data and the Python dependencies below. The recorded run used Tesseract 5.5.0, pypdfium2 5.13.0 and ReportLab 4.4.10. Fonts, rendering and OCR versions can change scores. Inspect any differences before replacing the snapshot.
+
+```bash
+python -m pip install -r requirements-demo.txt
+python -m tools.make_formats
+python -m tools.check_formats
+node --test tests/*.mjs
+```
+
+The [quality rules](docs/quality.mjs) run with Node or in the shared browser app. To synchronize the demo after review, run `python -m tools.build_demo` from the adjacent Claims AI Agent checkout.
 
 ## Reproduce the PDF extraction offline
 
